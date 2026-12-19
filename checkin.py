@@ -328,6 +328,53 @@ def is_missing_api_response(result):
     return not isinstance(result, dict) or result.get('request_failed') is True
 
 
+CHECKIN_LEDGER_LABELS = {'system:checkin', 'checkin', 'check-in', 'check_in'}
+
+
+DEBIT_WARNING = '今日签到流水有扣分，请暂停重复提交并在官网核对，原因及来源未确认'
+
+
+def checkin_days(entries):
+    """Classify visible days once. A debit takes priority even if a credit is also visible."""
+    days = {}
+    for row in entries:
+        day = row.get('date')
+        if not day or row.get('business') not in CHECKIN_LEDGER_LABELS:
+            continue
+        amount = parse_finite_number(row.get('change'))
+        if not amount:
+            continue
+        if amount < 0:
+            days[day] = 'debited'
+        else:
+            days.setdefault(day, 'credited')
+    return days
+
+
+def ledger_counts_text(confirmed, pending, unread, debited=0):
+    """Count each account once, independent of notification delivery or retries."""
+    parts = [f'已确认签到入账 {confirmed}/{confirmed + pending + unread + debited}']
+    if debited:
+        parts.insert(0, f'⚠️ 签到扣分 {debited}')
+    if pending:
+        parts.append(f'待确认 {pending}')
+    if unread:
+        parts.append(f'读取失败 {unread}')
+    return '；'.join(parts)
+
+
+def reconcile_unknown_submission(client):
+    if not client.get_points():
+        return '积分流水读取失败，请在官网核对今日入账', False
+    today = beijing_now().date().isoformat()
+    verdict = checkin_days(client.recent_entries).get(today)
+    if verdict == 'debited':
+        return DEBIT_WARNING, True
+    if verdict == 'credited':
+        return '官网今日已有签到入账，本次请求结果仍待确认', False
+    return '最近可见流水中未见今日签到入账，请在官网核对', False
+
+
 def summarize_checkin_failure(result):
     """Describe failures using fixed labels and allowlisted, non-secret metadata."""
     if not isinstance(result, dict):
@@ -335,7 +382,21 @@ def summarize_checkin_failure(result):
 
     reason = str(result.get('reason', '')).strip().lower()
     message = str(result.get('message', '')).strip().lower()
-    if reason == 'checkin-challenge-unavailable':
+    if reason == 'submission-unknown':
+        label = '签到已尝试提交，结果待核对；本轮停止重复提交'
+        if result.get('invalid_response'):
+            label += '（响应格式异常）'
+    elif reason == 'browser-outcome-unresolved':
+        label = '此前浏览器提交待核对；请在官网确认该账号流水后处理本机标记'
+    elif reason == 'browser-state-unavailable':
+        label = '无法记录浏览器提交状态，已拦截提交；请检查本机状态目录'
+    elif reason == 'browser-busy':
+        label = '本机浏览器任务已锁定；请先确认是否有任务正在运行'
+    elif reason in ('browser-cookie-ambiguous', 'browser-identity-unverified'):
+        label = '无法确认浏览器账号，本次未提交；请在官网确认登录账号'
+    elif reason in ('browser-manual-incomplete', 'browser-checkin-unavailable'):
+        label = '未观察到人工签到，请在官网核对流水'
+    elif reason == 'checkin-challenge-unavailable':
         label = '未获取有效签到验证，本次未提交签到，请稍后重试'
     elif reason == 'checkin-challenge-expired':
         label = '签到验证已过期，本次未提交签到，请稍后重试'
@@ -393,6 +454,8 @@ def is_normal_checkin_result(result):
         return False
 
     message = str(result.get('message', '')).strip().lower()
+    if message == 'checkin!' and str(result.get('code')) in ('0', '1'):
+        return True
     if any(marker in message for marker in NORMAL_CHECKIN_MESSAGES):
         return True
 
@@ -466,45 +529,19 @@ def summarize_current_run_gain(result, is_success, client):
     return claim + '；已读取流水中未识别到今日正变动（不等于没有入账，记录可能缺失或延迟）'
 
 
-def attempt_browser_checkin(client, max_attempts=2):
-    """Turnstile 兜底：真浏览器打开官方签到页完成验证并签到。
-
-    返回浏览器签到结果 dict；返回 None 表示兜底被禁用或环境不可用。
-    任何异常都不应中断主流程，最终失败按 turnstile 原语义处理。
-    """
-    if os.environ.get('GLADOS_BROWSER_CHECKIN', '1').strip().lower() in ('0', 'false', 'no', 'off'):
-        return None
-    # GitHub Actions 是数据中心 IP + 无头临时容器，Turnstile 基本不可能放行，
-    # 默认禁用以免浪费 runner 分钟数；确要尝试可显式设 GLADOS_BROWSER_CHECKIN=1。
-    if (os.environ.get('GITHUB_ACTIONS', '').strip().lower() in ('1', 'true', 'yes')
-            and os.environ.get('GLADOS_BROWSER_CHECKIN', '').strip().lower() not in ('1', 'true', 'yes', 'on')):
-        log("⏭️ 检测到 GitHub Actions 环境：浏览器兜底默认禁用（数据中心 IP 无法可靠通过 Turnstile，请转本地运行）")
+def attempt_browser_checkin(client):
+    """Explicit foreground handoff only; a scheduled task should use the ledger."""
+    enabled = ('1', 'true', 'yes', 'on')
+    if (os.environ.get('GLADOS_MANUAL_BROWSER', '').strip().lower() not in enabled
+            or os.environ.get('GITHUB_ACTIONS', '').strip().lower() in enabled):
         return None
     try:
         from browser_checkin import browser_checkin
-    except ImportError:
-        log("⚠️ playwright 未安装（pip install playwright && playwright install chromium），无法使用浏览器兜底")
-        return None
-    try:
-        ua = get_browser_headers().get('User-Agent')
-    except UserAgentConfigurationError:
-        ua = None
-    if not ua:
-        log("⚠️ 缺少浏览器 User-Agent，跳过浏览器兜底")
-        return None
-    result = None
-    for i in range(1, max(1, max_attempts) + 1):
-        log(f"🔄 浏览器签到兜底第 {i}/{max_attempts} 次（真页面自行完成 Turnstile）…")
-        try:
-            result = browser_checkin(client.cookie, ua)
-        except Exception as e:  # noqa: BLE001 - 兜底通道绝不冒泡异常
-            result = {'request_failed': True, 'reason': 'browser-checkin-error',
-                      'detail': type(e).__name__}
-        if is_normal_checkin_result(result) or is_non_retryable_checkin_result(result):
-            return result
-        if i < max_attempts:
-            time.sleep(8)
-    return result
+        if not client.get_status():
+            return {'request_failed': True, 'reason': 'browser-identity-unverified'}
+        return browser_checkin(client.cookie, client.email)
+    except Exception:
+        return {'request_failed': True, 'reason': 'browser-checkin-unavailable'}
 
 
 def checkin_with_retry(client, attempts=3, delay_seconds=60):
@@ -514,6 +551,9 @@ def checkin_with_retry(client, attempts=3, delay_seconds=60):
 
     for attempt in range(1, attempts + 1):
         last_result = client.checkin()
+        if isinstance(last_result, dict) and last_result.get('reason') == 'submission-unknown':
+            log('签到提交结果待核对，本轮停止重发并改查积分流水')
+            return last_result, False
         if is_normal_checkin_result(last_result):
             return last_result, True
 
@@ -522,8 +562,7 @@ def checkin_with_retry(client, attempts=3, delay_seconds=60):
             return last_result, False
 
         if is_turnstile_checkin_result(last_result):
-            # 2026-11 起官方签到接口要求 Cloudflare Turnstile 令牌，纯 API 无法取得；
-            # 改用真浏览器打开官方签到页，由页面自身完成验证（见 browser_checkin.py）。
+            # Stop here unless a person explicitly requested a foreground handoff.
             browser_result = attempt_browser_checkin(client)
             if browser_result is None:
                 log(f"❌ 签到需要人机验证，停止自动重试: {summarize_checkin_failure(last_result)}")
@@ -544,6 +583,35 @@ def checkin_with_retry(client, attempts=3, delay_seconds=60):
 
 # ================= 核心逻辑 =================
 
+def points_read_error(result):
+    """Return only fixed categories and bounded numeric codes for a failed read."""
+    if not isinstance(result, dict):
+        return '响应格式异常，未读到积分数据'
+    status = result.get('http_status')
+    if type(status) is int and 400 <= status <= 599:
+        if status == 401:
+            return 'HTTP 401，会话未通过认证，请在官网确认登录状态'
+        if status == 403:
+            return 'HTTP 403，访问被拒绝，请在官网查看访问提示'
+        return f'HTTP {status}，积分服务请求失败'
+    if result.get('invalid_headers') is True:
+        return '请求头格式无效，请检查 Cookie 和 User-Agent 的配置格式'
+    if result.get('invalid_response') is True:
+        return '响应格式异常，未读到有效 JSON'
+    if result.get('timed_out') is True:
+        return '积分服务请求超时'
+    if result.get('request_failed') is True:
+        return '网络或积分服务请求失败'
+    code = result.get('code', 0)
+    if not ((type(code) is int and code == 0) or code == '0'):
+        if type(code) is int and -999 <= code <= 999:
+            return f'积分接口返回错误（code={code}）'
+        return '积分接口返回错误'
+    if parse_finite_number(result.get('points')) is None:
+        return '响应缺少有效的积分余额'
+    return ''
+
+
 class GLaDOS:
     def __init__(self, cookie):
         self.cookie = cookie
@@ -551,6 +619,7 @@ class GLaDOS:
         self.email = "?"
         self.left_days = "?"
         self.points = "?"
+        self.points_error = ''
         self.points_change = "?"
         self.points_change_time = "未知"
         self.today_positive_change = None
@@ -573,8 +642,12 @@ class GLaDOS:
         # Validate local configuration before the retry loop or any network request.
         browser_headers = get_browser_headers()
         # Keep only fixed, non-secret failure metadata after all domains fail.
-        failure = {'request_failed': True, 'reason': 'request-failed'}
-        for d in DOMAINS if domains is None else domains:
+        submission = method == 'POST' and path == '/api/user/checkin'
+        failure = {'request_failed': True, 'reason': 'submission-unknown' if submission else 'request-failed'}
+        targets = DOMAINS if domains is None else domains
+        if submission:
+            targets = tuple(targets)[:1]
+        for d in targets:
             try:
                 url = f"{d}{path}"
                 h = HEADERS.copy()
@@ -587,15 +660,24 @@ class GLaDOS:
                     # 表单提交交给 requests 自动设置 Content-Type，
                     # 手动预设 JSON 头会被兑换接口拒绝。
                     h.pop('Content-Type', None)
-                    resp = requests.post(url, headers=h, data=data, timeout=10)
+                    resp = requests.post(url, headers=h, data=data, timeout=10, allow_redirects=not submission)
                 elif method == 'GET':
                     resp = requests.get(url, headers=h, timeout=10)
                 else:
-                    resp = requests.post(url, headers=h, json=data, timeout=10)
+                    resp = requests.post(url, headers=h, json=data, timeout=10, allow_redirects=not submission)
 
                 if resp.status_code == 200:
                     payload = resp.json()
                     if isinstance(payload, dict):
+                        if submission and is_missing_api_response(payload):
+                            return failure
+                        if submission and not (is_turnstile_checkin_result(payload) or is_non_retryable_checkin_result(payload)):
+                            code = payload.get('code')
+                            message = str(payload.get('message', '')).strip().lower()
+                            valid_code = type(code) in (int, str) and code in (0, 1, '0', '1')
+                            known_message = message == 'checkin!' or message.startswith(NORMAL_CHECKIN_MESSAGES)
+                            if not (valid_code and known_message):
+                                return failure
                         self.domain = d # Remember working domain
                         return payload
                     failure['invalid_response'] = True
@@ -625,8 +707,13 @@ class GLaDOS:
     def get_status(self):
         """获取状态：天数、邮箱"""
         res = self.req('GET', '/api/user/status')
-        if res and 'data' in res:
-            d = res['data']
+        if isinstance(res, dict):
+            code = res.get('code', 0)
+            if not ((type(code) is int and code == 0) or code == '0'):
+                return False
+            d = res.get('data')
+            if not isinstance(d, dict):
+                return False
             self.email = d.get('email', 'Unknown')
             self.left_days = str(d.get('leftDays', '?')).split('.')[0]
             return True
@@ -635,7 +722,8 @@ class GLaDOS:
     def get_points(self):
         """获取积分、变化历史、兑换计划"""
         res = self.req('GET', '/api/user/points')
-        if res and 'points' in res:
+        self.points_error = points_read_error(res)
+        if not self.points_error:
             # 当前积分（保留非零小数，不因 split('.') 截断小数奖励）
             formatted_pts = format_points_number(res.get('points', '0'), signed=False)
             self.points = formatted_pts if formatted_pts is not None else '0'
@@ -706,8 +794,11 @@ class GLaDOS:
                 for plan_data in plans.values():
                     if not isinstance(plan_data, dict):
                         continue
-                    need = int(plan_data.get('points', 0))
-                    days = plan_data.get('days', '?')
+                    cost = parse_finite_number(plan_data.get('points'))
+                    if cost is None or not cost.is_integer() or cost <= 0:
+                        continue  # An invalid optional plan does not invalidate the ledger.
+                    need = int(cost)
+                    days = html.escape(str(plan_data.get('days', '?')))
                     if pts >= need:
                         exchange_lines.append(f"✅ {need}分→{days}天 (可兑换)")
                     else:
@@ -936,19 +1027,19 @@ def today_rewards_summary(client):
     return f'；今日符合条件的正变动小计 {total} 分（已返回前10条流水中 {count} 笔；排除 exchange/refund 及无效日期/金额，完整性未确认，非全天合计，未关联本次请求）'
 
 
-def summarize_readonly_ledger(client, status_ok, points_ok):
+def summarize_readonly_ledger(status_ok, points_ok, outcome):
     """Describe ledger observations in read-only mode without sending a check-in."""
     if not status_ok:
         return '未获取（登录状态读取未成功，本次未发起签到请求）'
     if not points_ok:
         return '未获取（积分流水读取未成功，本次未发起签到请求）'
-    today_gain = getattr(client, 'today_positive_change', None)
-    if isinstance(today_gain, str):
-        return (
-            f'本次为只读核对（未发起签到请求）；今日已读取流水中一笔正变动 {today_gain} 分'
-            '（非今日合计，可能来自网页手动签到或其他变动）'
-        )
-    return '本次为只读核对（未发起签到请求）；已读取流水中未识别到今日正变动（不等于没有入账，今日可能尚未签到或记录延迟）'
+    if outcome == 'debited':
+        verdict = DEBIT_WARNING
+    elif outcome == 'credited':
+        verdict = '官网今日已有签到入账（来源不能归属到本次运行）'
+    else:
+        verdict = '今日签到待确认：最近 10 条流水未见当天带签到标签的正积分'
+    return f'本次为只读核对（未发起签到请求）；{verdict}'
 
 
 def render_account_card(
@@ -1022,25 +1113,33 @@ def notify_status_accounts(cookies):
         return 1
     exchange_plan = get_exchange_plan()
     results = []
-    success_cnt = 0
+    confirmed_cnt = pending_cnt = unread_cnt = debited_cnt = 0
+    day = beijing_now().date().isoformat()
 
     for i, cookie in enumerate(cookies, 1):
         g = GLaDOS(cookie)
         status_ok = g.get_status()
         points_ok = g.get_points() if status_ok else False
         query_ok = bool(status_ok and points_ok)
+        outcome = checkin_days(g.recent_entries).get(day) if query_ok else None
         if query_ok:
-            success_cnt += 1
+            if outcome == 'debited':
+                debited_cnt += 1
+            elif outcome == 'credited':
+                confirmed_cnt += 1
+            else:
+                pending_cnt += 1
             msg = '只读状态与积分核对（未发起签到请求，不触发人机验证）'
-        elif status_ok:
-            msg = '登录状态正常，但积分流水读取未成功（未发起签到请求）'
         else:
-            msg = '登录状态读取未成功，请检查会话配置或网络（未发起签到请求）'
+            unread_cnt += 1
+            msg = ('登录状态正常，但积分流水读取未成功（未发起签到请求）' if status_ok else
+                   '登录状态读取未成功，请检查会话配置或网络（未发起签到请求）')
 
-        gain_summary = summarize_readonly_ledger(g, status_ok, points_ok)
+        gain_summary = summarize_readonly_ledger(status_ok, points_ok, outcome)
         gain_summary += today_rewards_summary(g)
+        icon = '⚠️' if outcome == 'debited' else ('✅' if query_ok else '❌')
         log(
-            f"{'✅' if query_ok else '❌'} 账号 {i} | 积分: {g.points} | 流水观察: {gain_summary} | "
+            f"{icon} 账号 {i} | 积分: {g.points} | 流水观察: {gain_summary} | "
             f"天数: {g.left_days} | 模式: {msg}"
         )
         exchange_line = ""
@@ -1067,10 +1166,9 @@ def notify_status_accounts(cookies):
         log("⚠️ 未配置任何通知渠道（PUSHPLUS_TOKEN / SERVERCHAN_SENDKEY / TELEGRAM），无法发送状态推送")
         return 1
 
-    outcome = '只读核对完成' if success_cnt == len(cookies) else '只读核对异常'
-    title = f"GLaDOS状态核对: {outcome} {success_cnt}/{len(cookies)}"
+    title = f'GLaDOS只读核对：{ledger_counts_text(confirmed_cnt, pending_cnt, unread_cnt, debited_cnt)}'
     content = "".join(results)
-    content += '<p>说明：本次为只读状态与积分流水核对推送，未调用签到或兑换接口，不会触发 Turnstile 验证。</p>'
+    content += f'<p>核对日期：{day}（北京时间）。核对最近 10 条流水，同日有签到扣分时优先警示。本次未发起签到或兑换。</p>'
     content += f"<br><small>时间（北京时间 UTC+8）: {beijing_time()}</small>"
 
     push_ok = True
@@ -1081,7 +1179,7 @@ def notify_status_accounts(cookies):
     if tg_token and tg_chat_id:
         push_ok = bool(telegram_push(tg_token, tg_chat_id, title, content)) and push_ok
 
-    return 0 if (success_cnt == len(cookies) and push_ok) else 1
+    return 0 if (unread_cnt == 0 and push_ok) else 1
 
 
 def diagnose_accounts(cookies):
@@ -1139,9 +1237,11 @@ def main():
     results = []
     success_cnt = 0
     exchange_events = 0
+    debited_cnt = 0
 
     for i, cookie in enumerate(cookies, 1):
         g = GLaDOS(cookie)
+        debited = False
 
         # 1. Checkin
         attempts = int(os.environ.get("CHECKIN_MAX_ATTEMPTS", "3"))
@@ -1152,7 +1252,11 @@ def main():
         gain_summary = '未确认（最终请求未成功；本轮是否入账未知，请核对完整流水）'
         if is_non_retryable_checkin_result(res):
             # Stop all follow-up requests for this account after an explicit denial.
+            gain_summary = '未获取（认证被拒绝，今日签到状态未知）'
             g.exchange_result = '⏭️ 认证被拒绝，跳过兑换'
+        elif isinstance(res, dict) and res.get('reason') == 'submission-unknown':
+            gain_summary, debited = reconcile_unknown_submission(g)
+            g.exchange_result = '⏭️ 提交结果待核对，跳过兑换'
         elif is_missing_api_response(res):
             # Do not add more reads or attempt redemption during a transport outage.
             g.exchange_result = '⏭️ 本次请求失败，跳过积分查询和兑换'
@@ -1161,13 +1265,17 @@ def main():
             # 2. Get Info (Refresh data)
             g.get_status()
             g.get_points()
-            gain_summary = summarize_current_run_gain(res, is_success, g)
+            day = beijing_now().date().isoformat()
+            debited = checkin_days(g.recent_entries).get(day) == 'debited'
+            gain_summary = DEBIT_WARNING if debited else summarize_current_run_gain(res, is_success, g)
             gain_summary += today_rewards_summary(g)
 
             # 2.5 Auto exchange (issue #11): runs only after a normal check-in
             # so failed check-ins do not trigger unexpected redemptions.
             if exchange_plan:
-                if is_success:
+                if debited:
+                    g.exchange_result = '⏭️ 今日签到流水有扣分，跳过兑换'
+                elif is_success:
                     g.exchange_result = auto_exchange(g, exchange_plan)
                     if not g.exchange_result.startswith("⏭️"):
                         exchange_events += 1
@@ -1175,7 +1283,8 @@ def main():
                     g.exchange_result = '⏭️ 本次签到未成功，跳过兑换'
 
         # 3. Log
-        status_icon = "✅" if is_success else "❌"
+        debited_cnt += int(debited)
+        status_icon = "⚠️" if debited else ("✅" if is_success else "❌")
         # Actions logs are public in a public repository. Keep account details
         # inside the private notification instead of exposing the email here.
         log(
@@ -1198,7 +1307,7 @@ def main():
 
     # Exchange outcomes (success or failure) are worth notifying even when
     # PUSH_LEVEL=fail_only, otherwise an always-failing exchange stays silent.
-    if push_level == "fail_only" and success_cnt == len(cookies) and exchange_events == 0:
+    if push_level == "fail_only" and success_cnt == len(cookies) and not exchange_events and not debited_cnt:
         log("⏭️ 根据 PUSH_LEVEL=fail_only 设置，所有账号签到成功，跳过推送")
         return 0
 
@@ -1210,9 +1319,11 @@ def main():
     if ptoken or serverchan_sendkey or (tg_token and tg_chat_id):
         outcome = '本次运行成功' if success_cnt == len(cookies) else '本次运行失败'
         title = f"GLaDOS签到: {outcome} {success_cnt}/{len(cookies)}"
+        if debited_cnt:
+            title = f"GLaDOS ⚠️ 签到扣分 {debited_cnt}，请核对流水（请求正常 {success_cnt}/{len(cookies)}）"
         content = "".join(results)
         if success_cnt < len(cookies):
-            content += '<p>以上仅反映本次运行。失败账号的今日签到状态未知，请结合当天其他成功运行或官网签到日历核对。</p>'
+            content += '<p>成功数只统计本次提交结果。请查看各账号的入账核验，或在官网签到日历核对今天的记录。</p>'
         content += f"<br><small>时间（北京时间 UTC+8）: {beijing_time()}</small>"
         
         if ptoken:
