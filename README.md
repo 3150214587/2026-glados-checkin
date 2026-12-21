@@ -210,7 +210,7 @@ python checkin.py
 
 ## 许可
 
-沿用原项目 README 的 MIT 许可声明。图表组件的第三方许可单独保留于 [Star History License](docs/star-history-LICENSE.txt)。
+本 fork 中由 3150214587 原创的多账号配置、调度、积分诊断及相关测试等修改采用 [MITNC-1.0](LICENSE-MITNC)。[上游项目](https://github.com/lankerr/2026-glados-checkin/tree/b0c8d8e039e63e098147db8122ecc9338a6fe356) 的代码及文档仍沿用原项目 README 的 MIT 许可声明。图表组件的第三方许可单独保留于 [Star History License](docs/star-history-LICENSE.txt)。
 
 ---
 
